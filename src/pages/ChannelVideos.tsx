@@ -115,7 +115,7 @@ export default function ChannelVideos({ channel, language, onVideoSelect, onBack
                 {elapsedMs != null && ` · ${(elapsedMs / 1000).toFixed(1)} 秒`}
               </h2>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-5 gap-4">
               {videos.map((video) => (
                 <VideoCard
                   key={video.id}

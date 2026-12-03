@@ -18,7 +18,7 @@ export function VideoCard({ video, language, onPlay, onOpenChannel }: VideoCardP
       className="group relative bg-[#18181b] rounded-xl overflow-hidden border border-[#27272a] hover:border-[#a855f7]/50 transition-all duration-200 cursor-pointer"
       onClick={() => onPlay(video)}
     >
-      <div className="relative aspect-video overflow-hidden bg-[#0a0a0a]">
+      <div className="relative aspect-[4/3] overflow-hidden bg-[#0a0a0a]">
         <img
           src={video.thumbnail}
           alt={video.title}

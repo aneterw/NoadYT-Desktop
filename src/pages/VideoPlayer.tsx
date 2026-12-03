@@ -1,6 +1,6 @@
 import { useEffect, useRef, useCallback, useState } from 'react'
 import { init, destroy, command, setProperty, getProperty, observeProperties, listenEvents, setVideoMarginRatio } from 'tauri-plugin-libmpv-api'
-import { getStreamUrl, playVideoExternal } from '@/lib/api'
+import { getStreamUrl, playStream, playVideoExternal } from '@/lib/api'
 import type { StreamResult } from '@/lib/types'
 import { t } from '@/lib/i18n'
 import { useApp } from '@/contexts/AppContext'
@@ -96,6 +96,8 @@ export default function VideoPlayer({ videoId, language, onBack, onPlayNext, aut
   const { playerType, externalPlayer, maxResolution, subtitleLanguage } = settings
   const videoRef = useRef<HTMLDivElement>(null)
   const mpvInitialized = useRef(false)
+  const mpvReady = useRef(false)
+  const mpvInitPromise = useRef<Promise<void> | null>(null)
   const [streamResult, setStreamResult] = useState<StreamResult | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -451,7 +453,6 @@ export default function VideoPlayer({ videoId, language, onBack, onPlayNext, aut
       let fileLoadedDone = false
       let fallbackTimer: number | null = null
       let videoCheckTimer: number | null = null
-
       const markVideoReady = () => {
         seenRef = true
         setVideoSeen(true)
@@ -462,12 +463,13 @@ export default function VideoPlayer({ videoId, language, onBack, onPlayNext, aut
         }
       }
 
-      // 備援看門狗：30 秒內若 video-format 仍是空（沒解出影片）才切外部
+      // 備援看門狗：300 秒內若 video-format 仍是空（沒解出影片）才切外部
+      // 測試期間先給足夠時間，避免誤切外部播放器
       const startFallbackWatchdog = () => {
         if (fallbackTimer !== null) return
         fallbackTimer = window.setTimeout(() => {
           if (!seenRef) void launchExternal()
-        }, 30000)
+        }, 300000)
       }
 
       // 屬性輪詢：video-format 非空 = 影片已解碼；time-pos 前進 = 播放中
@@ -500,117 +502,95 @@ export default function VideoPlayer({ videoId, language, onBack, onPlayNext, aut
       }
 
       const initMpv = async () => {
-        try {
-          // 與「被證實可播」的 smoke test 配置對齊：
-          // - 不指定 vo（讓 mpv 依 wid 自動選可用的輸出），避免 gpu-next 缺 Vulkan 時黑屏
-          // - YouTube DASH 串流必備 user-agent / referrer，否則 403 黑屏；Rust 抓不到時 fallback 瀏覽器 UA
-          const initialOptions: Record<string, string | boolean | number> = {
-            hwdec: 'auto-safe',
-            'keep-open': 'yes',
-            'force-window': 'yes',
-            'user-agent': streamResult.userAgent || 'Mozilla/5.0',
-            referrer: 'https://www.youtube.com',
-          }
-          const mpvConfig = {
-            initialOptions,
-            observedProperties: OBSERVED_PROPERTIES,
-          }
-          await init(mpvConfig)
-          mpvInitialized.current = true
-
-          // 影片畫面縮到「標題列與控制列之間」，讓上下 UI 不被 mpv 嵌入視窗蓋住
-          // （點 8：邊距改依 header/控制列實際高度量測，不再用固定 5%/7%）
-          void applyMargins()
-
-          // 點 6：套用上一支影片保存的字幕樣式/音訊延遲（localStorage）。
-          // 開關（sub 0/1）留到 file-loaded 加上字幕軌之後再套用，避免軌道還沒建好。
-          void (async () => {
-            const prefs = loadPlayerPrefs()
-            try {
-              if (prefs.audioDelay !== 0) {
-                await command('set', ['audio-delay', prefs.audioDelay / 1000])
-              }
-              if (streamResult.subtitles.length > 0) {
-                // 字幕樣式（字型/大小/顏色/背景含透明度）
-                if (prefs.subFont && prefs.subFont !== 'Sans') {
-                  await command('set', ['sub-font', prefs.subFont])
-                }
-                await command('set', ['sub-font-size', prefs.subSize])
-                if (prefs.subColor) await command('set', ['sub-color', prefs.subColor])
-                // 字幕背景：必須先設 background-box，sub-back-color 才會畫出半透明背景框（AARRGGBB）
-                await command('set', ['sub-border-style', 'background-box']).catch(() => {})
-                await command('set', ['sub-back-color', withAlpha(prefs.subBg, prefs.subBgOpacity)])
-                if (typeof prefs.subPos === 'number') {
-                  await command('set', ['sub-pos', prefs.subPos]).catch(() => {})
-                }
-              }
-            } catch {
-              // 設定套用失敗不影響播放（mpv 尚未載入字幕軌時可能暫存失敗）
+        if (mpvInitPromise.current) return mpvInitPromise.current
+        mpvInitPromise.current = (async () => {
+          try {
+            const initialOptions: Record<string, string | boolean | number> = {
+              hwdec: 'no',
+              // 這支 libmpv 沒有 gdi VO（會 fatal: Video output gdi not found!），必須用 gpu
+              vo: 'gpu',
+              'keep-open': 'yes',
+              'force-window': 'yes',
+              'user-agent': streamResult.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+              referrer: 'https://www.youtube.com',
+              'stream-lavf-o': 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+              'demuxer-max-bytes': '50MiB',
+              'msg-level': 'all=v',
+              'ao': 'wasapi',
+              pause: false,
             }
-          })()
-
-          await observeProperties(OBSERVED_PROPERTIES, ({ name, data }) => {
-            // 注意：pause 變化「不要」setPlaying —— playing 是 init effect 的相依，
-            // 會觸發 cleanup → destroy() 拆掉 mpv 實例（暫停就變透明、之後卡死的大 bug 根因）
-            // pause 狀態由 isPaused + 每秒輪詢管理
-          if (name === 'time-pos') {
-              const t = typeof data === 'number' ? data : 0
-              // seek 後 1.5 秒內不讓輪詢把滑桿拉回原點（問題 2）
-              if (Date.now() - lastSeekRef.current < 1500) return
-              setTimePos(t)
-              // time-pos 在推進 = 影片正在播，取消備援看門狗
-              if (t > 0 && !seenRef) markVideoReady()
-            } else if (name === 'duration') {
-              setDuration(typeof data === 'number' ? data : 0)
+            const mpvConfig = {
+              initialOptions,
+              observedProperties: OBSERVED_PROPERTIES,
             }
-          })
+            await init(mpvConfig)
+            mpvInitialized.current = true
+            mpvReady.current = true
+            setDiagLog((prev) => [...prev.slice(-40), '[diag] init OK'])
 
-          // 診斷：mpv 目前用的影像輸出裝置（video-vo，例如 wid / d3d11 / ...）
-          // 此 build 常讀不到 video-vo（影片正常顯示時也會失敗），純診斷用；
-          // 失敗只記錄一次，避免 t3s/t8s 重複 spam
-          let voFailureLogged = false
-          const readVideoVo = async (tag: string) => {
-            let desc = 'n/a'
-            try {
-              const v = await getProperty('video-vo', 'string')
-              desc = v == null ? 'null' : Array.isArray(v) ? v.join('|') : String(v)
-              setVideoVo(desc || '（空值）')
-              setDiagLog((prev) => [...prev.slice(-40), `[diag] ${tag} video-vo => ${desc || '（空值）'}`])
-            } catch (e: unknown) {
-              const m = e instanceof Error ? e.message : String(e)
-              desc = `讀取失敗: ${m}`.slice(0, 80)
-              setVideoVo(desc)
-              if (!voFailureLogged) {
-                voFailureLogged = true
-                setDiagLog((prev) => [...prev.slice(-40), `[diag] ${tag} video-vo ${desc}`])
-              }
-            }
-          }
-          void readVideoVo('t0')
-          setTimeout(() => { void readVideoVo('t3s') }, 3000)
-          setTimeout(() => { void readVideoVo('t8s') }, 8000)
+            void applyMargins()
 
-          const audioUrl = streamResult.audioUrl ?? null
-          const subs = streamResult.subtitles
-
-          // 事件監聽：audio/sub 掛載 + 出畫面偵測 + mpv log 收集。
-          // 注意：不要 unlisten 整組監聽，video-reconfig 等後續事件仍要收。
-          // 音訊/字幕掛載主流程改在 loadfile 之後直接做（事件通道不穩，
-          // 只靠 file-loaded 會「有影像沒音訊」）；handler 只做補漏
-          const audioAttached = { current: false }
-          const subsAttached = { current: false }
-          const attachAudioAndSubs = async () => {
-            if (audioAttached.current && subsAttached.current) return
-            if (!audioAttached.current && audioUrl) {
+            void (async () => {
+              const prefs = loadPlayerPrefs()
               try {
-                await command('audio-add', [audioUrl, 'select'])
-                audioAttached.current = true
-              } catch (audioErr: unknown) {
-                const m = audioErr instanceof Error ? audioErr.message : String(audioErr)
-                setDiagLog((prev) => [...prev.slice(-40), `[diag] audio-add 失敗: ${m}`.slice(0, 120)])
+                if (prefs.audioDelay !== 0) {
+                  await command('set', ['audio-delay', prefs.audioDelay / 1000])
+                }
+                if (streamResult.subtitles.length > 0) {
+                  if (prefs.subFont && prefs.subFont !== 'Sans') {
+                    await command('set', ['sub-font', prefs.subFont])
+                  }
+                  await command('set', ['sub-font-size', prefs.subSize])
+                  if (prefs.subColor) await command('set', ['sub-color', prefs.subColor])
+                  await command('set', ['sub-border-style', 'background-box']).catch(() => {})
+                  await command('set', ['sub-back-color', withAlpha(prefs.subBg, prefs.subBgOpacity)])
+                  if (typeof prefs.subPos === 'number') {
+                    await command('set', ['sub-pos', prefs.subPos]).catch(() => {})
+                  }
+                }
+              } catch {
+                // 設定套用失敗不影響播放
+              }
+            })()
+
+            await observeProperties(OBSERVED_PROPERTIES, ({ name, data }) => {
+              if (name === 'time-pos') {
+                const t = typeof data === 'number' ? data : 0
+                if (Date.now() - lastSeekRef.current < 1500) return
+                setTimePos(t)
+                if (t > 0 && !seenRef) markVideoReady()
+              } else if (name === 'duration') {
+                setDuration(typeof data === 'number' ? data : 0)
+              }
+            })
+
+            let voFailureLogged = false
+            const readVideoVo = async (tag: string) => {
+              let desc = 'n/a'
+              try {
+                const v = await getProperty('current-vo', 'string')
+                desc = v == null ? 'null' : Array.isArray(v) ? v.join('|') : String(v)
+                setVideoVo(desc || '（空值）')
+                setDiagLog((prev) => [...prev.slice(-40), '[diag] ' + tag + ' current-vo => ' + (desc || '（空值）')])
+              } catch (e: unknown) {
+                const m = e instanceof Error ? e.message : String(e)
+                desc = '讀取失敗: ' + m
+                setVideoVo(desc.slice(0, 80))
+                if (!voFailureLogged) {
+                  voFailureLogged = true
+                  setDiagLog((prev) => [...prev.slice(-40), '[diag] ' + tag + ' current-vo ' + desc.slice(0, 80)])
+                }
               }
             }
-            if (!subsAttached.current) {
+            void readVideoVo('t0')
+            setTimeout(() => { void readVideoVo('t3s') }, 3000)
+            setTimeout(() => { void readVideoVo('t8s') }, 8000)
+
+            const subs = streamResult.subtitles
+
+            const subsAttached = { current: false }
+            const attachSubs = async () => {
+              if (subsAttached.current) return
               try {
                 for (const sub of subs) {
                   await command('sub-add', [sub.path])
@@ -625,75 +605,89 @@ export default function VideoPlayer({ videoId, language, onBack, onPlayNext, aut
                 subsAttached.current = true
               } catch (subErr: unknown) {
                 const m = subErr instanceof Error ? subErr.message : String(subErr)
-                setDiagLog((prev) => [...prev.slice(-40), `[diag] sub-add 失敗: ${m}`.slice(0, 120)])
+                setDiagLog((prev) => [...prev.slice(-40), '[diag] sub-add 失敗: ' + m.slice(0, 120)])
               }
             }
-          }
-          const unlisten = await listenEvents((event) => {
-            if (event.event === 'video-reconfig') {
-              // 畫面真正出來了 → 取消備援看門狗
-              markVideoReady()
-            } else if (event.event === 'log-message') {
-              // 收集 mpv 內部訊息作診斷證據（只留與影片輸出/錯誤相關的）
-              const txt = String(event.text ?? '')
-              if (/vo|vid|wid|window|video|error|403|fail/i.test(txt)) {
-                setDiagLog((prev) => [...prev.slice(-40), `[${event.level}] ${txt.slice(0, 160)}`])
-              }
-            } else if (event.event === 'file-loaded' && !fileLoadedDone) {
-              // 補漏：事件先到就立刻掛，到不了就靠 loadfile 後的延遲掛載
-              fileLoadedDone = true
-              void attachAudioAndSubs()
-            } else if (event.event === 'end-file') {
-              if (event.reason === 'error') {
-                // 暫存錯誤（HLS chunk 403、斷流等）不再強切外部：
-                // 影片沒起來才切，起來了只提示、讓 mpv 自己重試
-                if (!seenRef) {
-                  void launchExternal()
-                } else {
+            const unlisten = await listenEvents((event) => {
+              if (event.event === 'video-reconfig') {
+                markVideoReady()
+              } else if (event.event === 'log-message') {
+                const txt = String(event.text ?? '')
+                if (/vo|vid|wid|window|video|error|403|fail/i.test(txt)) {
+                  setDiagLog((prev) => [...prev.slice(-40), '[' + event.level + '] ' + txt.slice(0, 160)])
+                }
+              } else if (event.event === 'file-loaded' && !fileLoadedDone) {
+                fileLoadedDone = true
+                void attachSubs()
+              } else if (event.event === 'end-file') {
+                if (event.reason === 'error') {
                   setError('串流中斷，嘗試重新播放中...')
-                }
-              } else if (event.reason === 'eof') {
-                // 影片正常播完：自動輪播開啟時不顯示「播放完畢」覆蓋層，直接輪播下一支
-                if (autoPlayNext) {
-                  playNext()
-                } else {
-                  setVideoEnded(true)
+                } else if (event.reason === 'eof') {
+                  if (autoPlayNext) {
+                    playNext()
+                  } else {
+                    setVideoEnded(true)
+                  }
                 }
               }
-            }
-          })
-          unlistenEvents = unlisten
+            })
+            unlistenEvents = unlisten
 
-          await command('loadfile', [streamResult.path, 'replace'])
-          // 新影片載入：重置輪播狀態，避免舊 eof-reached 狀態殘留造成閃爍
-          hasTriggeredNext.current = false
-          prevEof.current = false
-          setVideoEnded(false)
-          // 延遲補掛載：file-loaded 事件收不到時（通道不穩），2 秒後直接掛音訊/字幕，
-          // 保證「有影像就有音訊」
-          setTimeout(() => { void attachAudioAndSubs() }, 2000)
-          setTimeout(() => { void attachAudioAndSubs() }, 6000)
-          startFallbackWatchdog()
-          startVideoPolling()
-          setLoading(false)
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : String(err)
-          setError(message)
-          setLoading(false)
-        }
+            hasTriggeredNext.current = false
+            prevEof.current = false
+            setVideoEnded(false)
+            setTimeout(() => { void attachSubs() }, 2000)
+            setTimeout(() => { void attachSubs() }, 6000)
+            startFallbackWatchdog()
+            startVideoPolling()
+            setLoading(false)
+          } catch (err: unknown) {
+            const m = err instanceof Error ? err.message : String(err)
+            setDiagLog((prev) => [...prev.slice(-40), '[diag] init FAILED: ' + m.slice(0, 160)])
+            setError('libmpv init 失敗: ' + m)
+            setLoading(false)
+          }
+        })()
+        return mpvInitPromise.current
       }
 
-      initMpv()
+      void initMpv()
       return () => {
         unlistenEvents?.()
         unlistenEvents = null
         if (fallbackTimer !== null) window.clearTimeout(fallbackTimer)
         if (videoCheckTimer !== null) window.clearTimeout(videoCheckTimer)
-        void destroy().catch(() => {})
-        mpvInitialized.current = false
       }
     }
   }, [playerType, streamResult, launchExternal])
+
+  // 每次換影片都要重新 loadfile（mpv 實例已 init，stream 可重複載入）
+  // 確保 init 已完成後再執行，避免 wid 設定失敗
+  useEffect(() => {
+    if (playerType !== 'internal' || !streamResult || !mpvReady.current) return
+
+    const loadVideoStream = async () => {
+      const audioUrl = streamResult.audioUrl ?? null
+      await mpvInitPromise.current
+      try {
+        await playStream(streamResult.path, audioUrl ?? undefined)
+        setDiagLog((prev) => [...prev.slice(-40), '[diag] loadfile OK'])
+      } catch (err: unknown) {
+        const m = err instanceof Error ? err.message : String(err)
+        setDiagLog((prev) => [...prev.slice(-40), '[diag] loadfile FAILED: ' + m.slice(0, 160)])
+        setError('播放失敗: ' + m)
+        setLoading(false)
+      }
+    }
+    void loadVideoStream()
+  }, [playerType, streamResult, mpvReady.current])
+
+  // 組件卸載時停止播放，避免返回影片列表後聲音還在
+  useEffect(() => {
+    return () => {
+      void command('stop').catch(() => {})
+    }
+  }, [])
 
   if (playerType === 'external') {
     return (
@@ -976,7 +970,7 @@ export default function VideoPlayer({ videoId, language, onBack, onPlayNext, aut
             <summary className="cursor-pointer text-[#71717a] hover:text-[#a855f7] select-none">診斷</summary>
             <div className="mt-2 w-72 max-h-40 overflow-y-auto rounded bg-black/60 p-2 font-mono space-y-1">
               <div className="text-[#fbbf24]">
-                video-vo = {videoVo || '（未知）'} ｜ videoSeen = {videoSeen ? '是' : '否'}
+                current-vo = {videoVo || '（未知）'} ｜ videoSeen = {videoSeen ? '是' : '否'}
               </div>
               {diagLog.length === 0 ? (
                 <div className="text-[#71717a]">（尚無 mpv log）</div>

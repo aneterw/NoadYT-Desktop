@@ -48,6 +48,7 @@ export interface AppSettings {
   externalPlayer: ExternalPlayer
   searchLimit: number
   channelLimit: number
+  autoPlayNext: boolean
 }
 
 export type AppLanguage = 'zh-Hant' | 'zh-Hans' | 'en' | 'ja' | 'es'

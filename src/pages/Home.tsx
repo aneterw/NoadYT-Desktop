@@ -179,7 +179,7 @@ function SearchTab({
           <div>
             <h2 className="font-bold text-[#e4e4e7]">{resultsLabel}</h2>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-5 gap-4">
             {mediaType === 'videos'
               ? (results as Video[]).map((v) => (
                   <VideoCard key={v.id} video={v} language={language} onPlay={onOpenVideo} />

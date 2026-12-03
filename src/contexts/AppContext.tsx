@@ -136,6 +136,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   externalPlayer: 'vlc',
   searchLimit: 60,
   channelLimit: 30,
+  autoPlayNext: false,
 }
 
 interface AppContextValue {

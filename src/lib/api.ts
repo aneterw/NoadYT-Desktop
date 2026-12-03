@@ -161,6 +161,14 @@ export async function playVideoExternal(
   })
 }
 
+/** 後端順序執行 set_property("audio-file") + command("loadfile")，播放 DASH 分離音視頻串流 */
+export async function playStream(videoUrl: string, audioUrl?: string): Promise<void> {
+  return callCommand<void>('play_stream', {
+    videoUrl,
+    audioUrl,
+  })
+}
+
 /** 偵測外部播放器主程式路徑（供設定頁顯示） */
 export async function detectPlayers(): Promise<{ vlc: string | null; mpv: string | null }> {
   return callSimpleCommand<{ vlc: string | null; mpv: string | null }>('detect_players', {})

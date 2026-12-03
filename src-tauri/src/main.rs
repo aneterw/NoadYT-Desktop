@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 use tauri::command;
 use tauri::Builder;
 use tauri::Manager;
+use tauri_plugin_libmpv::MpvExt;
+use raw_window_handle::HasRawWindowHandle;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -107,10 +109,17 @@ fn get_stream_url(input: GetStreamUrlInput) -> Result<StreamResult, String> {
     let video_url = parsed.get("video_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let audio_url = parsed.get("audio_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let user_agent = parsed.get("user_agent").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let is_live = parsed.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
+    let _is_live = parsed.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false);
 
     if video_url.is_empty() {
         return Err("串流來源未回傳影像 URL".to_string());
+    }
+
+    // googlevideo 對剛生成的 URL 有 ~2 秒保護期（期間任何請求都回 403），
+    // 取流完成後先等過保護期再回傳，避免 play_stream 立即 loadfile 被拒。
+    if video_url.starts_with("http") {
+        dlog!("[DEBUG get_stream_url] wait 3s for googlevideo 403 window");
+        std::thread::sleep(std::time::Duration::from_millis(3000));
     }
 
     // 字幕軌（本地 vtt 路徑）
@@ -127,8 +136,7 @@ fn get_stream_url(input: GetStreamUrlInput) -> Result<StreamResult, String> {
     }
 
     let audio_url_opt = if audio_url.is_empty() { None } else { Some(audio_url) };
-    dlog!("[DEBUG get_stream_url] STREAM source=run19.py video_url_len={} audio={} is_live={} subs={} ua_len={}",
-        video_url.len(), audio_url_opt.is_some(), is_live, subtitles.len(), user_agent.len());
+    dlog!("[DEBUG get_stream_url] STREAM video_url={} audio_url={} ua_len={}", video_url, audio_url_opt.as_deref().unwrap_or_default(), user_agent.len());
 
     Ok(StreamResult {
         path: video_url,
@@ -137,6 +145,124 @@ fn get_stream_url(input: GetStreamUrlInput) -> Result<StreamResult, String> {
         user_agent: if user_agent.is_empty() { None } else { Some(user_agent) },
     })
 }
+
+/// 後端順序執行 command("loadfile") + command("audio-add")，
+/// 由 mpv 保證正確順序，避免前端多次 IPC 呼叫的時序問題。
+/// 音軌失敗不致命，至少還有影像播放。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayStreamInput {
+    video_url: String,
+    audio_url: Option<String>,
+}
+
+#[command]
+fn play_stream(app: tauri::AppHandle, input: PlayStreamInput) -> Result<(), String> {
+    dlog!("[DEBUG play_stream v2] START video_url_len={} audio_url_len={} audio_is_some={}",
+        input.video_url.len(), input.audio_url.as_deref().unwrap_or("").len(),
+        input.audio_url.is_some());
+
+    let mpv = app.mpv();
+
+    // 1. 自動獲取 WebView2 視窗句柄並設為 mpv wid
+    if let Some(window) = app.get_webview_window("main") {
+        if let Ok(raw) = window.raw_window_handle() {
+            match raw {
+                raw_window_handle::RawWindowHandle::Win32(handle) => {
+                    let hwnd = handle.hwnd.get() as i64;
+                    let _ = mpv.set_property("wid", &serde_json::json!(hwnd), "main");
+                    dlog!("[DEBUG play_stream] set wid={} for window 'main'", hwnd);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. loadfile 載入視頻串流（replace 模式清空舊 playlist）
+    // googlevideo 在取流後短時間內會回 403：loadfile 命令本身會成功，但檔案快速失敗、
+    // 核心回到 idle。以 idle-active 驗證載入是否真的成立，失敗則等過保護期後重試。
+    let mut loaded = false;
+    for attempt in 1..=3 {
+        let args: Vec<serde_json::Value> = vec![
+            serde_json::json!(input.video_url),
+            serde_json::json!("replace"),
+        ];
+        mpv.command("loadfile", &args, "main")
+            .map_err(|e| format!("loadfile failed: {}", e))?;
+
+        // 載入啟動時 idle-active 會立刻變 false；快速失敗（403）則維持/回到 true
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let opening = matches!(
+            mpv.get_property("idle-active".into(), "flag".into(), "main"),
+            Ok(serde_json::Value::Bool(false))
+        );
+        if opening {
+            // 再觀察 1.2 秒：若又回到 idle 表示載入快速失敗（如 403）
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let still_playing = matches!(
+                mpv.get_property("idle-active".into(), "flag".into(), "main"),
+                Ok(serde_json::Value::Bool(false))
+            );
+            if still_playing {
+                loaded = true;
+                dlog!("[DEBUG play_stream v2] load OK on attempt {}", attempt);
+                break;
+            }
+        }
+        dlog!("[DEBUG play_stream v2] load attempt {} did not stick (可能 403 保護期)", attempt);
+        if attempt < 3 {
+            // 等過 403 保護期再重試
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+        }
+    }
+    if !loaded {
+        return Err("影片載入失敗：串流伺服器拒絕連線（URL 可能仍在保護期或已過期）".to_string());
+    }
+
+    // 3. 等待影片載入完成，再添加外部音軌
+    // 使用 audio-add 命令（標準 mpv 方式），需在 loadfile 之後、影片載入後執行
+    std::thread::sleep(std::time::Duration::from_millis(2000));
+    
+    if let Some(ref a) = input.audio_url {
+        dlog!("[DEBUG play_stream v2] adding external audio via audio-add: len={}", a.len());
+        
+        // 使用 audio-add 命令添加外部音頻軌道
+        // audio-add <url>
+        let audio_args: Vec<serde_json::Value> = vec![
+            serde_json::json!(a),
+        ];
+        
+        // 嘗試多次，因為 mpv 可能還沒完全準備好
+        for attempt in 1..=5 {
+            let result = mpv.command("audio-add", &audio_args, "main");
+            match result {
+                Ok(_) => {
+                    dlog!("[DEBUG play_stream v2] audio-add OK on attempt {}", attempt);
+                    break;
+                }
+                Err(e) => {
+                    dlog!("[DEBUG play_stream v2] audio-add attempt {} failed: {}", attempt, e);
+                    if attempt < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                }
+            }
+        }
+    } else {
+        dlog!("[DEBUG play_stream v2] no audio_url provided");
+    }
+
+    // 4. 確保外部音軌被選中、取消靜音、設定音量
+    let _ = mpv.set_property("aid", &serde_json::json!(1), "main");
+    let _ = mpv.set_property("mute", &serde_json::json!(false), "main");
+    let _ = mpv.set_property("volume", &serde_json::json!(100), "main");
+
+    dlog!("[DEBUG play_stream] done");
+
+    Ok(())
+}
+
+
 
 
 
@@ -730,6 +856,7 @@ fn main() {
             search_videos,
             search_channels,
             get_stream_url,
+            play_stream,
             play_with_external_player,
             play_video_external,
             detect_players,

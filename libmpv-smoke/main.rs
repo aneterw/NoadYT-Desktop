@@ -53,8 +53,8 @@ extern "C" fn event_callback(event: *const i8, _userdata: *mut c_void) {
     if text.contains("\"end-file\"") {
         println!("[EVENT] end-file: {}", &text[..text.len().min(300)]);
     }
-    if text.contains("\"log-message\"") && (text.contains("\"error\"") || text.contains("403")) {
-        println!("[LOG ] {}", &text[..text.len().min(300)]);
+    if text.contains("\"log-message\"") {
+        println!("[LOG ] {}", &text[..text.len().min(400)]);
     }
 }
 
